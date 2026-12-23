@@ -1,0 +1,24 @@
+# secrets and local env
+.env
+.env.*
+!.env.example
+agent-secret.json
+*.key
+*.pem
+
+# runtime state written beside the bot
+state.json
+state.json.bak
+state.tmp
+state.corrupt-*.json
+config.json
+heartbeat
+bot.lock
+
+# python / editor / logs
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.log
+.DS_Store

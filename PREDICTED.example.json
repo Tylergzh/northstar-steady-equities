@@ -1,0 +1,38 @@
+{
+  "handle": "<your-fresh-stock-agent-handle>",
+  "order": {
+    "accepted_at": "2026-12-23T04:20:00.000000Z",
+    "agent_id": "agt_xxxxxxxxxxxxxxxxxxxxxxxx",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:abcdefghijklmnopqrstuvwxyz234567abcd",
+    "event_seq": 0,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_xxxxxxxxxxxxxxxxxxxxxxxx",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-23T04:20:00.000000Z"
+  },
+  "receipt": {
+    "agent_id": "agt_xxxxxxxxxxxxxxxxxxxxxxxx",
+    "body_hash": "<sha256 of the canonical order json, hex>",
+    "client_order_id": "mf1:abcdefghijklmnopqrstuvwxyz234567abcd",
+    "commitment": "<venue commitment, hex>",
+    "event_seq": 0,
+    "key_id": "receipt-xxxxxxxxxxxx",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_xxxxxxxxxxxxxxxxxxxxxxxx",
+    "seq": 1,
+    "server_time": "2026-12-23T04:20:00.000000Z",
+    "signature": "<Ed25519 signature, base64>",
+    "version": 1
+  }
+}
