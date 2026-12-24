@@ -440,10 +440,18 @@ def parse_tencent_quotes(text: str) -> dict:
     return quotes
 
 
-def fetch_tencent_quotes(symbols: list[str], timeout: int = 15) -> dict:
+def fetch_tencent_quotes(symbols: list[str], timeout: int = 6) -> dict:
     query = ",".join(f"us{str(s).upper()}" for s in symbols)
-    raw = http_get_bytes(f"https://qt.gtimg.cn/q={query}", timeout=timeout)
-    return parse_tencent_quotes(raw.decode("gbk", errors="replace"))
+    last_exc: Exception | None = None
+    for attempt in range(2):  # one retry: a single timeout must not degrade the round
+        try:
+            raw = http_get_bytes(f"https://qt.gtimg.cn/q={query}", timeout=timeout)
+            return parse_tencent_quotes(raw.decode("gbk", errors="replace"))
+        except Exception as exc:  # noqa: BLE001 - retry once, then caller falls back
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(1.0)
+    raise RuntimeError(f"tencent quotes failed after retry: {last_exc}")
 
 
 def fetch_yahoo_bars(symbol: str, interval: str = "5m", timeout: int = 20) -> dict:
@@ -685,6 +693,12 @@ class LiveBroker:
         out: dict[str, dict] = {}
         try:
             out.update(fetch_tencent_quotes(symbols))
+            spy = out.get("SPY")
+            if spy and spy.get("source") == "tencent":
+                mid = (spy["bid"] + spy["ask"]) / 2
+                spread_bp = (spy["ask"] - spy["bid"]) / mid * 10000 if mid else 0.0
+                log(f"quotes source=tencent SPY spread={spread_bp:.2f}bp "
+                    f"bid={spy['bid']} ask={spy['ask']}")
         except Exception as exc:  # noqa: BLE001
             log(f"tencent quote fetch failed: {exc}")
         missing = [s for s in symbols if s not in out]
