@@ -50,7 +50,7 @@ northstar-steady-equities/
 ├── .env.example             环境变量占位（无任何真实密钥）
 ├── .gitignore               排除 .env、state.json、日志等
 ├── PREDICTED.example.json   PREDICTED.json 的占位示例
-└── tests/test_bot.py        stdlib unittest（38 个用例）
+└── tests/test_bot.py        stdlib unittest（47 个用例）
 ```
 
 ## 运行前准备
@@ -177,14 +177,14 @@ node cli/makefun.mjs submit --competition predicted-stocks-week-01 \
 predicted.gg 不提供行情接口（“The venue sends no market data”），所以 bot 自带两个公开行情源：
 
 - **5 分钟 K 线**（VWAP / EMA / 动量）：主源 Yahoo Finance chart JSON（`query1/query2.finance.yahoo.com`，本地缓存 55 秒）；被 429 限流时自动回退到腾讯美股分钟线（`web.ifzq.gtimg.cn/appstock/app/usMinute/query`，按 5 分钟聚合成 OHLCV）。
-- **实时买卖价差**：腾讯美股报价（`qt.gtimg.cn`，GBK 编码，字段 9/19 为买一/卖一）——用于价差过滤与下单价。腾讯报价不可用时退回 Yahoo 最新价并给出 10bp 的保守估计价差（价差门槛会自然阻止开新仓，只保留平仓能力）。
+- **实时买卖价差**（备选链，2026-12-25 加入）：① 腾讯美股报价域名轮换 `https://qt.gtimg.cn`（6 秒）→ `https://sqt.gtimg.cn`（3 秒）→ `http://qt.gtimg.cn`（3 秒），GBK 编码，字段 9/19 为买一/卖一，最坏总耗时 12 秒；② 腾讯缺失的标的走 Yahoo v7 quote（cookie+crumb，免 Key）真实 bid/ask，但必须过护栏——`ask>bid`、mid 偏离最新价 ≤20bp、bid/ask size>0、字段齐全——任一不过就丢弃该标的（盘后 Yahoo 报价常为垃圾值，宁可不交易）；③ 仍缺失才退回 Yahoo 最新价的合成报价（约 20bp 估计价差，价差门槛自然阻止开新仓，只保留平仓能力）。每轮日志逐标的打印 `quotes <SYM> source=<源> spread=<bp>`。策略与 2.5bp 价差上限不变。
 
 限价单本身对行情延迟有保护：挂单价偏离时只会不成交（25 秒后撤单重报），不会扫穿价差。若主机访问不到这些公开源，bot 会一直空转日志而不乱下单；此时可换到能访问的机器（如 Muse 云机），或在 `bot.py` 的 `LiveBroker.quotes/bars` 里接你信任的行情源。
 
 ## 本地自检
 
 ```sh
-python3 -m unittest discover -s tests -v      # 38 个用例：nonce 公式 / 订单标签 / 白名单拒 crypto / 12-24 半天市与 12-25 休市 / 价差拒绝 / 回撤熔断 / 行情解析 / main.py 两次字节一致 等
+python3 -m unittest discover -s tests -v      # 47 个用例：nonce 公式 / 订单标签 / 白名单拒 crypto / 12-24 半天市与 12-25 休市 / 价差拒绝 / 回撤熔断 / 行情解析 / 报价备选链与 Yahoo 护栏 / main.py 两次字节一致 等
 python3 main.py                                # 需要当前目录或 /bot 有 PREDICTED.json；输出到 /output/PREDICTED.json
 python3 bind.py --dry-run --handle demo --makefun-account-id acct_demo
 python3 bot.py --dry-run --once --commit8 0123abcd

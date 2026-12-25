@@ -39,6 +39,7 @@ Paper money only. The API key is read from CT_API_KEY and never stored.
 from __future__ import annotations
 
 import argparse
+import http.cookiejar
 import json
 import math
 import os
@@ -440,18 +441,172 @@ def parse_tencent_quotes(text: str) -> dict:
     return quotes
 
 
+# Quote chain (Tyler approved 2026-12-25): Tencent endpoint rotation, then
+# guarded Yahoo v7 NBBO, then the synthetic last-price fallback in
+# LiveBroker.quotes. Strategy and the 2.5bp spread gate are unchanged.
+TENCENT_QUOTE_ENDPOINTS = (
+    ("tencent", "https://qt.gtimg.cn/q={query}"),
+    ("tencent-sqt", "https://sqt.gtimg.cn/q={query}"),
+    ("tencent-http", "http://qt.gtimg.cn/q={query}"),
+)
+YAHOO_V7_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
+YAHOO_V7_MAX_MID_DEVIATION_BPS = 20.0
+_YAHOO_V7_CACHE: dict = {}
+
+
 def fetch_tencent_quotes(symbols: list[str], timeout: int = 6) -> dict:
+    """Tencent US quotes with endpoint rotation.
+
+    First endpoint keeps the approved 6s timeout; rotated endpoints get half
+    (3s) and there is no sleep between attempts, so the worst case is
+    6+3+3=12s -- inside the old 6s+1s sleep+6s retry budget (13s).
+    An endpoint that answers with no parseable quotes counts as a failure
+    and rotation continues.
+    """
     query = ",".join(f"us{str(s).upper()}" for s in symbols)
     last_exc: Exception | None = None
-    for attempt in range(2):  # one retry: a single timeout must not degrade the round
+    for idx, (source, template) in enumerate(TENCENT_QUOTE_ENDPOINTS):
+        attempt_timeout = timeout if idx == 0 else max(2, timeout // 2)
         try:
-            raw = http_get_bytes(f"https://qt.gtimg.cn/q={query}", timeout=timeout)
-            return parse_tencent_quotes(raw.decode("gbk", errors="replace"))
-        except Exception as exc:  # noqa: BLE001 - retry once, then caller falls back
+            raw = http_get_bytes(template.format(query=query),
+                                 timeout=attempt_timeout)
+            quotes = parse_tencent_quotes(raw.decode("gbk", errors="replace"))
+            if quotes:
+                for quote in quotes.values():
+                    quote["source"] = source
+                return quotes
+            last_exc = RuntimeError(f"{source} returned no quotes")
+        except Exception as exc:  # noqa: BLE001 - rotate, then caller falls back
             last_exc = exc
-            if attempt == 0:
-                time.sleep(1.0)
-    raise RuntimeError(f"tencent quotes failed after retry: {last_exc}")
+    raise RuntimeError(f"tencent quotes failed on all endpoints: {last_exc}")
+
+
+def _as_finite_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def yahoo_v7_rejection(item: dict) -> str | None:
+    """Guardrails for Yahoo v7 NBBO; None means the quote may be used.
+
+    Yahoo serves garbage bid/ask outside regular hours for many symbols
+    (observed 2026-12-25: QQQ/NVDA mids far from last), so every check must
+    pass or the symbol is dropped rather than traded on a stale touch.
+    """
+    bid = _as_finite_float(item.get("bid"))
+    ask = _as_finite_float(item.get("ask"))
+    bid_size = _as_finite_float(item.get("bidSize"))
+    ask_size = _as_finite_float(item.get("askSize"))
+    last = _as_finite_float(item.get("regularMarketPrice"))
+    if None in (bid, ask, bid_size, ask_size, last):
+        return "missing_fields"
+    if bid <= 0 or ask <= 0 or last <= 0:
+        return "nonpositive_price"
+    if ask <= bid:
+        return "ask_not_above_bid"
+    if bid_size <= 0 or ask_size <= 0:
+        return "zero_size"
+    mid = (bid + ask) / 2.0
+    if abs(mid / last - 1.0) * 10000.0 > YAHOO_V7_MAX_MID_DEVIATION_BPS:
+        return "mid_deviates_from_last"
+    return None
+
+
+def parse_yahoo_v7_quotes(payload: dict,
+                          symbols: list[str] | None = None) -> tuple[dict, dict]:
+    """Return (accepted quotes, {symbol: rejection reason}) from v7 JSON."""
+    wanted = {str(s).upper() for s in symbols} if symbols else None
+    quotes: dict[str, dict] = {}
+    rejected: dict[str, str] = {}
+    result = ((payload.get("quoteResponse") or {}).get("result")) or []
+    for item in result:
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get("symbol") or "").upper()
+        if not symbol or (wanted is not None and symbol not in wanted):
+            continue
+        reason = yahoo_v7_rejection(item)
+        if reason is not None:
+            rejected[symbol] = reason
+            continue
+        quotes[symbol] = {
+            "symbol": symbol,
+            "bid": float(item["bid"]),
+            "ask": float(item["ask"]),
+            "last": float(item["regularMarketPrice"]),
+            "prev_close": _as_finite_float(
+                item.get("regularMarketPreviousClose")) or 0.0,
+            "ts": str(item.get("regularMarketTime") or ""),
+            "source": "yahoo-v7",
+        }
+    return quotes, rejected
+
+
+def _make_cookie_opener():
+    jar = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar))
+
+
+def _opener_get_bytes(opener, url: str, timeout: int) -> bytes:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"}, method="GET")
+    with opener.open(request, timeout=timeout) as response:
+        return response.read()
+
+
+def _yahoo_v7_session(timeout: int, force_refresh: bool = False):
+    """(opener, host, crumb) for Yahoo v7; cookie+crumb cached 10 minutes."""
+    cached = _YAHOO_V7_CACHE.get("session")
+    if (cached and not force_refresh
+            and time.time() - cached[3] < 600.0):
+        return cached[0], cached[1], cached[2]
+    opener = _make_cookie_opener()
+    try:  # fc.yahoo.com 404s but sets the cookie the crumb endpoint needs
+        _opener_get_bytes(opener, "https://fc.yahoo.com", min(4, timeout))
+    except Exception:  # noqa: BLE001 - cookie may already be set; try crumb
+        pass
+    last_exc: Exception | None = None
+    for host in YAHOO_V7_HOSTS:
+        try:
+            crumb = _opener_get_bytes(
+                opener, f"https://{host}/v1/test/getcrumb",
+                timeout).decode("utf-8", errors="replace").strip()
+            if crumb and "<" not in crumb:
+                _YAHOO_V7_CACHE["session"] = (opener, host, crumb, time.time())
+                return opener, host, crumb
+            last_exc = RuntimeError(f"{host} returned an empty crumb")
+        except Exception as exc:  # noqa: BLE001 - try the next host
+            last_exc = exc
+    raise RuntimeError(f"yahoo v7 crumb failed: {last_exc}")
+
+
+def fetch_yahoo_v7_quotes(symbols: list[str], timeout: int = 6) -> dict:
+    """Guarded Yahoo v7 NBBO for symbols Tencent could not quote."""
+    query = ",".join(str(s).upper() for s in symbols)
+    for attempt in range(2):  # second pass only after a 401/403 crumb refresh
+        opener, host, crumb = _yahoo_v7_session(timeout,
+                                                force_refresh=attempt > 0)
+        url = (f"https://{host}/v7/finance/quote?symbols={query}"
+               f"&crumb={urllib.parse.quote(crumb)}")
+        try:
+            raw = _opener_get_bytes(opener, url, timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403) and attempt == 0:
+                _YAHOO_V7_CACHE.pop("session", None)
+                continue
+            raise RuntimeError(f"yahoo v7 quote HTTP {exc.code}") from exc
+        quotes, rejected = parse_yahoo_v7_quotes(
+            json.loads(raw.decode("utf-8")), symbols)
+        for symbol, reason in sorted(rejected.items()):
+            log(f"yahoo-v7 quote rejected {symbol}: {reason}")
+        return quotes
+    raise RuntimeError("yahoo v7 quote failed after crumb refresh")
 
 
 def fetch_yahoo_bars(symbol: str, interval: str = "5m", timeout: int = 20) -> dict:
@@ -690,27 +845,36 @@ class LiveBroker:
 
     # -- market data ------------------------------------------------------
     def quotes(self, symbols: list[str]) -> dict:
+        # Chain: Tencent rotation -> guarded Yahoo v7 NBBO -> synthetic
+        # last-price fallback (wide spread blocks new entries, exits only).
         out: dict[str, dict] = {}
         try:
             out.update(fetch_tencent_quotes(symbols))
-            spy = out.get("SPY")
-            if spy and spy.get("source") == "tencent":
-                mid = (spy["bid"] + spy["ask"]) / 2
-                spread_bp = (spy["ask"] - spy["bid"]) / mid * 10000 if mid else 0.0
-                log(f"quotes source=tencent SPY spread={spread_bp:.2f}bp "
-                    f"bid={spy['bid']} ask={spy['ask']}")
         except Exception as exc:  # noqa: BLE001
-            log(f"tencent quote fetch failed: {exc}")
+            log(f"tencent quote chain failed: {exc}")
         missing = [s for s in symbols if s not in out]
         if missing:
-            for sym in missing:
-                try:
-                    payload = fetch_yahoo_bars(sym)
-                    fb = yahoo_fallback_quote(sym, payload)
-                    if fb:
-                        out[sym] = fb
-                except Exception as exc:  # noqa: BLE001
-                    log(f"yahoo fallback quote failed for {sym}: {exc}")
+            try:
+                out.update(fetch_yahoo_v7_quotes(missing))
+            except Exception as exc:  # noqa: BLE001
+                log(f"yahoo-v7 quote fetch failed: {exc}")
+        missing = [s for s in symbols if s not in out]
+        for sym in missing:
+            try:
+                payload = fetch_yahoo_bars(sym)
+                fb = yahoo_fallback_quote(sym, payload)
+                if fb:
+                    out[sym] = fb
+            except Exception as exc:  # noqa: BLE001
+                log(f"yahoo fallback quote failed for {sym}: {exc}")
+        for sym in symbols:
+            quote = out.get(sym)
+            if quote:
+                log(f"quotes {sym} source={quote.get('source')} "
+                    f"spread={spread_bps(float(quote['bid']), float(quote['ask'])):.2f}bp "
+                    f"bid={quote['bid']} ask={quote['ask']} last={quote['last']}")
+            else:
+                log(f"quotes {sym} source=none (all quote sources failed)")
         return out
 
     def bars(self, symbol: str) -> list[dict]:

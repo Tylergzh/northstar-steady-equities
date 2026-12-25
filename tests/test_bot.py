@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -646,6 +647,180 @@ class FeedParsingTests(unittest.TestCase):
         self.assertEqual(second["c"], 100.4)
         self.assertAlmostEqual(second["v"], 70.0)
         self.assertEqual(bot.tencent_minutes_to_bars(rows, "baddate"), [])
+
+
+def tencent_sample(symbol="SPY", last="740.23", bid="739.83", ask="739.89"):
+    fields = ["0"] * 40
+    fields[0] = "200"
+    fields[3] = last
+    fields[4] = "734.44"
+    fields[9] = bid
+    fields[10] = "520"
+    fields[19] = ask
+    fields[20] = "480"
+    fields[30] = "2026-12-24 13:00:01"
+    return f'v_us{symbol}="' + "~".join(fields) + '";\n'
+
+
+def yahoo_v7_item(symbol="SPY", **overrides):
+    item = {"symbol": symbol, "bid": 739.83, "ask": 739.89, "bidSize": 520,
+            "askSize": 480, "regularMarketPrice": 740.23,
+            "regularMarketPreviousClose": 734.44,
+            "regularMarketTime": 1798120000}
+    item.update(overrides)
+    return item
+
+
+def yahoo_v7_payload(*items):
+    return {"quoteResponse": {"result": list(items), "error": None}}
+
+
+class QuoteChainTests(unittest.TestCase):
+    def test_tencent_rotation_order_and_timeouts(self):
+        calls = []
+
+        def fake_get(url, timeout=15, headers=None):
+            calls.append((url, timeout))
+            if "sqt.gtimg.cn" in url:
+                return tencent_sample().encode("gbk")
+            raise TimeoutError("timed out")
+
+        with unittest.mock.patch.object(bot, "http_get_bytes", fake_get):
+            quotes = bot.fetch_tencent_quotes(["SPY", "QQQ"])
+        self.assertEqual([c[0].split("/")[2] for c in calls],
+                         ["qt.gtimg.cn", "sqt.gtimg.cn"])
+        self.assertTrue(calls[0][0].startswith("https://"))
+        self.assertEqual([c[1] for c in calls], [6, 3])
+        self.assertEqual(quotes["SPY"]["source"], "tencent-sqt")
+
+        calls.clear()
+
+        def fake_get2(url, timeout=15, headers=None):
+            calls.append((url, timeout))
+            if url.startswith("http://"):
+                return tencent_sample().encode("gbk")
+            if "sqt.gtimg.cn" in url:
+                raise TimeoutError("timed out")
+            return b'v_pv_none_match="1";'  # answers but no quotes: rotate
+
+        with unittest.mock.patch.object(bot, "http_get_bytes", fake_get2):
+            quotes = bot.fetch_tencent_quotes(["SPY"])
+        self.assertEqual([c[0] for c in calls],
+                         ["https://qt.gtimg.cn/q=usSPY",
+                          "https://sqt.gtimg.cn/q=usSPY",
+                          "http://qt.gtimg.cn/q=usSPY"])
+        self.assertEqual([c[1] for c in calls], [6, 3, 3])
+        self.assertEqual(quotes["SPY"]["source"], "tencent-http")
+
+    def test_yahoo_v7_accepts_guarded_quote(self):
+        quotes, rejected = bot.parse_yahoo_v7_quotes(
+            yahoo_v7_payload(yahoo_v7_item()), ["SPY"])
+        self.assertEqual(rejected, {})
+        self.assertEqual(quotes["SPY"]["source"], "yahoo-v7")
+        self.assertEqual(quotes["SPY"]["bid"], 739.83)
+        self.assertLess(bot.spread_bps(quotes["SPY"]["bid"],
+                                       quotes["SPY"]["ask"]), 2.5)
+
+    def test_yahoo_v7_rejects_ask_not_above_bid(self):
+        for overrides in ({"ask": 739.83}, {"bid": 740.00, "ask": 739.89}):
+            quotes, rejected = bot.parse_yahoo_v7_quotes(
+                yahoo_v7_payload(yahoo_v7_item(**overrides)), ["SPY"])
+            self.assertEqual(quotes, {})
+            self.assertEqual(rejected, {"SPY": "ask_not_above_bid"})
+
+    def test_yahoo_v7_rejects_mid_deviating_from_last(self):
+        # observed after-hours garbage: mid far from regularMarketPrice
+        item = yahoo_v7_item("QQQ", bid=717.24, ask=717.49, bidSize=1,
+                             askSize=1, regularMarketPrice=680.84)
+        quotes, rejected = bot.parse_yahoo_v7_quotes(
+            yahoo_v7_payload(item), ["QQQ"])
+        self.assertEqual(quotes, {})
+        self.assertEqual(rejected, {"QQQ": "mid_deviates_from_last"})
+
+    def test_yahoo_v7_rejects_zero_size(self):
+        for overrides in ({"bidSize": 0}, {"askSize": 0}):
+            quotes, rejected = bot.parse_yahoo_v7_quotes(
+                yahoo_v7_payload(yahoo_v7_item(**overrides)), ["SPY"])
+            self.assertEqual(quotes, {})
+            self.assertEqual(rejected, {"SPY": "zero_size"})
+
+    def test_yahoo_v7_rejects_missing_fields(self):
+        item = yahoo_v7_item()
+        del item["askSize"]
+        quotes, rejected = bot.parse_yahoo_v7_quotes(
+            yahoo_v7_payload(item, yahoo_v7_item("QQQ", bid=None)),
+            ["SPY", "QQQ"])
+        self.assertEqual(quotes, {})
+        self.assertEqual(rejected, {"SPY": "missing_fields",
+                                    "QQQ": "missing_fields"})
+
+    def test_fetch_yahoo_v7_cookie_crumb_flow(self):
+        bot._YAHOO_V7_CACHE.clear()
+        self.addCleanup(bot._YAHOO_V7_CACHE.clear)
+        urls = []
+
+        def fake_get(opener, url, timeout):
+            urls.append(url)
+            if "fc.yahoo.com" in url:
+                raise bot.urllib.error.HTTPError(url, 404, "nf", None, None)
+            if "getcrumb" in url:
+                return b"testcrumb"
+            return json.dumps(yahoo_v7_payload(
+                yahoo_v7_item(),
+                yahoo_v7_item("QQQ", bid=717.24, ask=717.49,
+                              regularMarketPrice=680.84))).encode()
+
+        with unittest.mock.patch.object(bot, "_make_cookie_opener",
+                                        lambda: object()), \
+                unittest.mock.patch.object(bot, "_opener_get_bytes", fake_get):
+            quotes = bot.fetch_yahoo_v7_quotes(["SPY", "QQQ"])
+        self.assertIn("SPY", quotes)
+        self.assertNotIn("QQQ", quotes)  # guardrail dropped it
+        self.assertTrue(any("getcrumb" in u for u in urls))
+        self.assertTrue(any("crumb=testcrumb" in u for u in urls))
+
+    def test_quote_chain_yahoo_fills_only_missing(self):
+        broker = bot.LiveBroker("key", "handle")
+        seen = {}
+
+        def fake_yahoo(symbols):
+            seen["missing"] = list(symbols)
+            return {"QQQ": dict(tight_quote("QQQ"), source="yahoo-v7")}
+
+        def no_bars(symbol):
+            raise AssertionError("synthetic fallback must not run")
+
+        with unittest.mock.patch.object(
+                bot, "fetch_tencent_quotes",
+                lambda symbols: {"SPY": dict(tight_quote("SPY"),
+                                             source="tencent")}), \
+                unittest.mock.patch.object(bot, "fetch_yahoo_v7_quotes",
+                                           fake_yahoo), \
+                unittest.mock.patch.object(bot, "fetch_yahoo_bars", no_bars):
+            quotes = broker.quotes(["SPY", "QQQ"])
+        self.assertEqual(seen["missing"], ["QQQ"])
+        self.assertEqual(quotes["SPY"]["source"], "tencent")
+        self.assertEqual(quotes["QQQ"]["source"], "yahoo-v7")
+
+    def test_quote_chain_all_sources_fail_to_synthetic(self):
+        broker = bot.LiveBroker("key", "handle")
+
+        def boom(symbols):
+            raise RuntimeError("all endpoints timed out")
+
+        bars_payload = {"meta": {"regularMarketPrice": 740.23,
+                                 "previousClose": 734.44}, "bars": []}
+        with unittest.mock.patch.object(bot, "fetch_tencent_quotes", boom), \
+                unittest.mock.patch.object(bot, "fetch_yahoo_v7_quotes",
+                                           lambda symbols: {}), \
+                unittest.mock.patch.object(bot, "fetch_yahoo_bars",
+                                           lambda symbol: bars_payload):
+            quotes = broker.quotes(["SPY"])
+        self.assertEqual(quotes["SPY"]["source"], "yahoo-fallback")
+        self.assertTrue(quotes["SPY"]["estimated"])
+        # synthetic spread stays wide: the 2.5bp gate blocks new entries
+        self.assertGreater(bot.spread_bps(quotes["SPY"]["bid"],
+                                          quotes["SPY"]["ask"]), 2.5)
 
 
 class WindowGateTests(unittest.TestCase):
